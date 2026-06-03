@@ -1,8 +1,8 @@
 use accessibility_sys::{
     AXUIElementCreateApplication, AXUIElementRef, AXValueCreate, AXValueGetValue,
-    kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction, kAXSizeAttribute,
-    kAXStandardWindowSubrole, kAXUnknownSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize,
-    kAXWindowRole,
+    kAXDialogSubrole, kAXFloatingWindowSubrole, kAXPositionAttribute, kAXRaiseAction,
+    kAXSizeAttribute, kAXStandardWindowSubrole, kAXSystemDialogSubrole, kAXUnknownSubrole,
+    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole,
 };
 use bevy::ecs::component::Component;
 use bevy::math::IRect;
@@ -189,18 +189,28 @@ impl WindowOS {
     }
 
     /// Checks if the window is a "real" window based on its role and subrole.
-    /// It considers standard and floating window subroles as real.
+    ///
+    /// Considers any `AXWindow`-role window real *except* modal dialogs
+    /// (`AXDialog`, `AXSystemDialog`). Sheets and drawers are filtered
+    /// separately via `child_role()`. This is more permissive than the
+    /// historical "AXStandardWindow or AXFloatingWindow only" rule and
+    /// lets Electron-based apps (Teams, Discord, VS Code) — which often
+    /// report an empty or non-standard subrole on their main window —
+    /// be tiled.
     ///
     /// # Returns
     ///
     /// `true` if the window is real, `false` otherwise.
     fn is_real(&self) -> bool {
         let role = self.role().ok();
+        if role.as_deref() != Some(kAXWindowRole) {
+            return false;
+        }
         let subrole = self.subrole().ok();
-
-        subrole.as_deref() == Some(kAXStandardWindowSubrole)
-            || (role.as_deref() == Some(kAXWindowRole)
-                && subrole.as_deref() == Some(kAXFloatingWindowSubrole))
+        !matches!(
+            subrole.as_deref(),
+            Some(kAXDialogSubrole) | Some(kAXSystemDialogSubrole)
+        )
     }
 
     fn app_reference(&self) -> Option<CFRetained<AXUIWrapper>> {
