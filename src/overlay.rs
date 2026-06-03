@@ -3,8 +3,8 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSFloatingWindowLevel,
-    NSFont, NSGraphicsContext, NSParagraphStyle, NSScreen, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSFont, NSGraphicsContext, NSNormalWindowLevel, NSParagraphStyle, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowLevel, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -27,10 +27,25 @@ pub struct DimParams {
     /// The focused window rect to cut out (in Cocoa screen coordinates).
     /// `None` means dim everything (no focused window).
     pub cutout: Option<NSRect>,
-    pub border: Option<BorderParams>,
+    /// Outer inflation applied to the cutout — used so the outer half of
+    /// the border (drawn by the separate `BorderView` window) shows through
+    /// the dim layer. Equal to half the border width when a border is
+    /// enabled, 0 otherwise.
+    pub cutout_inflate: f64,
+    /// Corner radius for the rounded cutout.
+    pub cutout_radius: f64,
 }
 
-// ── DimView: fullscreen dark overlay with a transparent cutout + border ──
+/// Parameters for the focus-border overlay (separate, lower-level window).
+#[derive(Clone, PartialEq)]
+pub struct BorderOverlayParams {
+    /// The focused window rect (in Cocoa screen coordinates) — border is
+    /// stroked along this rect's edges. `None` means no border.
+    pub rect: Option<NSRect>,
+    pub border: BorderParams,
+}
+
+// ── DimView: fullscreen dark overlay with a transparent cutout ─────────
 
 #[derive(Debug, Clone)]
 struct DimViewIvars {
@@ -44,14 +59,8 @@ struct DimViewIvars {
     cutout_w: f64,
     cutout_h: f64,
     has_cutout: bool,
-    // Border params (only drawn if has_border is true).
-    has_border: bool,
-    border_r: f64,
-    border_g: f64,
-    border_b: f64,
-    border_opacity: f64,
-    border_width: f64,
-    border_radius: f64,
+    cutout_inflate: f64,
+    cutout_radius: f64,
 }
 
 define_class!(
@@ -79,16 +88,17 @@ define_class!(
             NSBezierPath::fillRect(bounds);
 
             if ivars.has_cutout {
-                let half = if ivars.has_border { ivars.border_width / 2.0 } else { 0.0 };
-                let radius = ivars.border_radius as CGFloat;
+                let inflate = ivars.cutout_inflate;
+                let radius = ivars.cutout_radius as CGFloat;
 
-                // Expand the cutout by half the border width so the clear hole
-                // extends just past the window edge. The border straddles the
-                // window edge: outer half visible in the cutout, inner half
-                // hidden behind the window.
+                // Expand the cutout by `inflate` (= border_width when a
+                // border is enabled) so the focus border — drawn by the
+                // separate BorderView entirely outside the tile, below
+                // the app-window layer — remains fully visible through
+                // the dim layer above.
                 let cutout = NSRect::new(
-                    NSPoint::new(ivars.cutout_x - half, ivars.cutout_y - half),
-                    NSSize::new(ivars.cutout_w + ivars.border_width, ivars.cutout_h + ivars.border_width),
+                    NSPoint::new(ivars.cutout_x - inflate, ivars.cutout_y - inflate),
+                    NSSize::new(ivars.cutout_w + 2.0 * inflate, ivars.cutout_h + 2.0 * inflate),
                 );
 
                 // Punch a rounded transparent hole using Clear compositing.
@@ -99,28 +109,6 @@ define_class!(
                     );
                     hole.fill();
                     ctx.setCompositingOperation(NSCompositingOperation::SourceOver);
-                }
-
-                // Draw border centered on the window edge — half grows
-                // outward (visible in the cutout), half grows inward (behind
-                // the window).
-                if ivars.has_border {
-                    let border_rect = NSRect::new(
-                        NSPoint::new(ivars.cutout_x, ivars.cutout_y),
-                        NSSize::new(ivars.cutout_w, ivars.cutout_h),
-                    );
-                    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        border_rect, radius, radius,
-                    );
-                    path.setLineWidth(ivars.border_width as CGFloat);
-                    let border_color = NSColor::colorWithSRGBRed_green_blue_alpha(
-                        ivars.border_r as CGFloat,
-                        ivars.border_g as CGFloat,
-                        ivars.border_b as CGFloat,
-                        ivars.border_opacity as CGFloat,
-                    );
-                    border_color.setStroke();
-                    path.stroke();
                 }
             }
         }
@@ -137,15 +125,6 @@ impl DimView {
         let (has_cutout, cx, cy, cw, ch) = params.cutout.map_or((false, 0.0, 0.0, 0.0, 0.0), |r| {
             (true, r.origin.x, r.origin.y, r.size.width, r.size.height)
         });
-        let (has_border, br, bg, bb, bo, bw, brad) =
-            params
-                .border
-                .as_ref()
-                .map_or((false, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0), |b| {
-                    (
-                        true, b.color.0, b.color.1, b.color.2, b.opacity, b.width, b.radius,
-                    )
-                });
         let this = Self::alloc(mtm).set_ivars(DimViewIvars {
             opacity: params.opacity,
             dim_r: params.color.0,
@@ -156,13 +135,102 @@ impl DimView {
             cutout_w: cw,
             cutout_h: ch,
             has_cutout,
-            has_border,
-            border_r: br,
-            border_g: bg,
-            border_b: bb,
-            border_opacity: bo,
-            border_width: bw,
-            border_radius: brad,
+            cutout_inflate: params.cutout_inflate,
+            cutout_radius: params.cutout_radius,
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+// ── BorderView: stroke a rounded border around the focused tile ───────
+
+#[derive(Debug, Clone)]
+struct BorderViewIvars {
+    cutout_x: f64,
+    cutout_y: f64,
+    cutout_w: f64,
+    cutout_h: f64,
+    has_cutout: bool,
+    border_r: f64,
+    border_g: f64,
+    border_b: f64,
+    border_opacity: f64,
+    border_width: f64,
+    border_radius: f64,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PaneruBorderView"]
+    #[ivars = BorderViewIvars]
+    #[derive(Debug)]
+    struct BorderView;
+
+    impl BorderView {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let ivars = self.ivars();
+            if !ivars.has_cutout {
+                return;
+            }
+            // Position the stroke entirely outside the focused tile. The
+            // border window sits below the app-window layer, so any
+            // portion of the stroke that overlapped the tile interior
+            // would be covered by the tile itself, leaving only the
+            // outer half visible and making the border look thinner
+            // than configured. By inflating the path rect by
+            // border_width/2, the stroke center lands at
+            // tile_edge + border_width/2 and the whole stroke lies
+            // outside the tile, fully visible through the dim cutout
+            // above (which is inflated by border_width to match).
+            let half = ivars.border_width / 2.0;
+            let border_rect = NSRect::new(
+                NSPoint::new(ivars.cutout_x - half, ivars.cutout_y - half),
+                NSSize::new(
+                    ivars.cutout_w + ivars.border_width,
+                    ivars.cutout_h + ivars.border_width,
+                ),
+            );
+            let radius = (ivars.border_radius + half) as CGFloat;
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                border_rect, radius, radius,
+            );
+            path.setLineWidth(ivars.border_width as CGFloat);
+            let border_color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                ivars.border_r as CGFloat,
+                ivars.border_g as CGFloat,
+                ivars.border_b as CGFloat,
+                ivars.border_opacity as CGFloat,
+            );
+            border_color.setStroke();
+            path.stroke();
+        }
+
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl BorderView {
+    fn new(mtm: MainThreadMarker, frame: NSRect, params: &BorderOverlayParams) -> Retained<Self> {
+        let (has_cutout, cx, cy, cw, ch) = params.rect.map_or((false, 0.0, 0.0, 0.0, 0.0), |r| {
+            (true, r.origin.x, r.origin.y, r.size.width, r.size.height)
+        });
+        let this = Self::alloc(mtm).set_ivars(BorderViewIvars {
+            cutout_x: cx,
+            cutout_y: cy,
+            cutout_w: cw,
+            cutout_h: ch,
+            has_cutout,
+            border_r: params.border.color.0,
+            border_g: params.border.color.1,
+            border_b: params.border.color.2,
+            border_opacity: params.border.opacity,
+            border_width: params.border.width,
+            border_radius: params.border.radius,
         });
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
@@ -210,7 +278,11 @@ fn full_screen_rect(mtm: MainThreadMarker) -> NSRect {
 
 // ── Overlay window factory ──────────────────────────────────────────────
 
-fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<NSWindow> {
+fn make_overlay_window(
+    mtm: MainThreadMarker,
+    cocoa_frame: NSRect,
+    level: NSWindowLevel,
+) -> Retained<NSWindow> {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -224,7 +296,7 @@ fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<N
     window.setBackgroundColor(Some(&NSColor::clearColor()));
     window.setIgnoresMouseEvents(true);
     window.setHasShadow(false);
-    window.setLevel(NSFloatingWindowLevel);
+    window.setLevel(level);
     window.setCollectionBehavior(
         NSWindowCollectionBehavior::Transient
             | NSWindowCollectionBehavior::IgnoresCycle
@@ -235,12 +307,23 @@ fn make_overlay_window(mtm: MainThreadMarker, cocoa_frame: NSRect) -> Retained<N
 
     window
 }
+
 // ── OverlayManager ──────────────────────────────────────────────────────
 
+/// Manages two stacked overlay windows:
+///
+/// * **Dim window** at `NSFloatingWindowLevel`: fullscreen dim layer with a
+///   punched-out cutout around the focused tile.
+/// * **Border window** at `NSNormalWindowLevel - 1`: fullscreen, transparent
+///   except for the rounded stroke that frames the focused tile. Sitting
+///   below all app-window layers, the border is naturally hidden where any
+///   floating/unmanaged window overlaps the focused tile — so a non-tiled
+///   window placed on top of the focused tile is no longer visually cut by
+///   the focus border.
 pub struct OverlayManager {
     mtm: MainThreadMarker,
-    /// Single fullscreen overlay window (dim + cutout + border).
-    overlay: Option<(Retained<NSWindow>, DimParams)>,
+    dim: Option<(Retained<NSWindow>, DimParams)>,
+    border: Option<(Retained<NSWindow>, BorderOverlayParams)>,
     hidden: bool,
 }
 
@@ -248,12 +331,13 @@ impl OverlayManager {
     pub fn new(mtm: MainThreadMarker) -> Self {
         Self {
             mtm,
-            overlay: None,
+            dim: None,
+            border: None,
             hidden: false,
         }
     }
 
-    /// Update the single fullscreen overlay.
+    /// Update the dim and border overlays for the current focused window.
     /// `focused_abs_cg` is the focused window rect in absolute CG coords,
     /// or `None` if no window is focused.
     pub fn update(
@@ -266,17 +350,14 @@ impl OverlayManager {
         let screen_h = primary_screen_height(self.mtm);
         let screen_rect = full_screen_rect(self.mtm);
 
-        // Convert the focused window rect from absolute CG to Cocoa coords,
-        // then to the overlay window's local coordinate system.
+        // Convert the focused window rect from absolute CG to local
+        // (overlay-window-relative) coords. Both overlay windows use the
+        // same fullscreen frame so the same local rect drives both.
         let cutout_local = focused_abs_cg.map(|cg_frame| {
             let cocoa = cg_abs_to_cocoa(cg_frame, screen_h);
-            // Convert from screen coords to local (window-relative) coords.
             NSRect::new(
                 NSPoint::new(
                     cocoa.origin.x - screen_rect.origin.x,
-                    // The view is flipped (isFlipped=true), so y goes top-down.
-                    // screen_rect top in Cocoa = screen_rect.origin.y + screen_rect.size.height
-                    // We need: local_y = screen_top - cocoa_top
                     (screen_rect.origin.y + screen_rect.size.height)
                         - (cocoa.origin.y + cocoa.size.height),
                 ),
@@ -284,37 +365,102 @@ impl OverlayManager {
             )
         });
 
-        let params = DimParams {
+        let want_dim = dim_opacity > 0.0;
+        let want_border = border.is_some() && cutout_local.is_some();
+
+        // Inflate the dim cutout by the full border width: the border is
+        // drawn entirely outside the focused tile by BorderView, so the
+        // cutout must extend out far enough to expose all of it through
+        // the dim layer above.
+        let cutout_inflate = border.map_or(0.0, |b| b.width);
+        let cutout_radius = border.map_or(0.0, |b| b.radius + b.width);
+
+        let dim_params = DimParams {
             opacity: dim_opacity,
             color: dim_color,
             cutout: cutout_local,
-            border: border.cloned(),
+            cutout_inflate,
+            cutout_radius,
         };
 
-        if let Some((window, stored)) = &mut self.overlay {
+        let border_params = BorderOverlayParams {
+            rect: cutout_local,
+            border: border.cloned().unwrap_or(BorderParams {
+                color: (0.0, 0.0, 0.0),
+                opacity: 0.0,
+                width: 0.0,
+                radius: 0.0,
+            }),
+        };
+
+        // ── Dim window ──
+        if want_dim {
+            self.sync_dim(screen_rect, dim_params);
+        } else if let Some((window, _)) = self.dim.take() {
+            window.orderOut(None::<&AnyObject>);
+        }
+
+        // ── Border window ──
+        if want_border {
+            self.sync_border(screen_rect, border_params);
+        } else if let Some((window, _)) = self.border.take() {
+            window.orderOut(None::<&AnyObject>);
+        }
+
+        self.hidden = false;
+    }
+
+    fn sync_dim(&mut self, screen_rect: NSRect, params: DimParams) {
+        if let Some((window, stored)) = &mut self.dim {
             if *stored != params {
-                // Recreate the content view with new params.
                 let view = DimView::new(self.mtm, screen_rect, &params);
                 window.setContentView(Some(&view));
                 window.setFrame_display(screen_rect, true);
             }
             if self.hidden {
                 window.orderFront(None::<&AnyObject>);
-                self.hidden = false;
             }
             *stored = params;
         } else {
-            let window = make_overlay_window(self.mtm, screen_rect);
+            let window = make_overlay_window(self.mtm, screen_rect, NSFloatingWindowLevel);
             let view = DimView::new(self.mtm, screen_rect, &params);
             window.setContentView(Some(&view));
             window.orderFront(None::<&AnyObject>);
-            self.overlay = Some((window, params));
-            self.hidden = false;
+            self.dim = Some((window, params));
+        }
+    }
+
+    fn sync_border(&mut self, screen_rect: NSRect, params: BorderOverlayParams) {
+        if let Some((window, stored)) = &mut self.border {
+            if *stored != params {
+                let view = BorderView::new(self.mtm, screen_rect, &params);
+                window.setContentView(Some(&view));
+                window.setFrame_display(screen_rect, true);
+            }
+            if self.hidden {
+                window.orderFront(None::<&AnyObject>);
+            }
+            *stored = params;
+        } else {
+            // Below all app windows so the stroke is hidden wherever any
+            // window — tiled, floating, or unmanaged — overlaps the focus
+            // rect. The focused tile itself naturally hides the inner half
+            // of the stroke; the outer half is visible through the dim
+            // cutout (inflated by border_width/2) on the dim layer above.
+            let window =
+                make_overlay_window(self.mtm, screen_rect, NSNormalWindowLevel - 1);
+            let view = BorderView::new(self.mtm, screen_rect, &params);
+            window.setContentView(Some(&view));
+            window.orderFront(None::<&AnyObject>);
+            self.border = Some((window, params));
         }
     }
 
     pub fn remove_all(&mut self) {
-        if let Some((window, _)) = self.overlay.take() {
+        if let Some((window, _)) = self.dim.take() {
+            window.orderOut(None::<&AnyObject>);
+        }
+        if let Some((window, _)) = self.border.take() {
             window.orderOut(None::<&AnyObject>);
         }
         self.hidden = false;
@@ -324,7 +470,10 @@ impl OverlayManager {
         if self.hidden {
             return;
         }
-        if let Some((window, _)) = &self.overlay {
+        if let Some((window, _)) = &self.dim {
+            window.orderOut(None::<&AnyObject>);
+        }
+        if let Some((window, _)) = &self.border {
             window.orderOut(None::<&AnyObject>);
         }
         self.hidden = true;
@@ -461,8 +610,7 @@ impl FlashMessageManager {
             window.setFrame_display(frame, true);
             window.orderFront(None::<&AnyObject>);
         } else {
-            let window = make_overlay_window(self.mtm, frame);
-            window.setLevel(NSFloatingWindowLevel + 1);
+            let window = make_overlay_window(self.mtm, frame, NSFloatingWindowLevel + 1);
             let view = FlashMessageView::new(
                 self.mtm,
                 NSRect::new(NSPoint::new(0.0, 0.0), size),
