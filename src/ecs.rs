@@ -573,6 +573,7 @@ pub fn setup_bevy_app(sender: EventSender, receiver: Receiver<Event>) -> Result<
 
 struct WindowProperties {
     params: Vec<WindowParams>,
+    default_padding: i32,
 }
 
 impl WindowProperties {
@@ -580,7 +581,10 @@ impl WindowProperties {
         let bundle_id = app.bundle_id().unwrap_or_default();
         let title = window.title().unwrap_or_default();
         let params = config.find_window_properties(&title, &bundle_id);
-        Self { params }
+        Self {
+            params,
+            default_padding: config.default_window_padding(),
+        }
     }
 
     pub fn floating(&self) -> bool {
@@ -624,13 +628,13 @@ impl WindowProperties {
         self.params
             .iter()
             .find_map(|props| props.vertical_padding)
-            .unwrap_or(0)
+            .unwrap_or(self.default_padding)
     }
 
     pub fn horizontal_padding(&self) -> i32 {
         self.params
             .iter()
             .find_map(|props| props.horizontal_padding)
-            .unwrap_or(0)
+            .unwrap_or(self.default_padding)
     }
 }

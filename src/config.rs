@@ -381,6 +381,12 @@ impl Config {
             .max(0.0)
     }
 
+    /// Default per-window padding fallback (pixels). Used by
+    /// `WindowProperties` when no matching `[windows.*]` rule sets one.
+    pub fn default_window_padding(&self) -> i32 {
+        self.options().default_window_padding.unwrap_or(6).clamp(0, 50)
+    }
+
     /// Finds a keybinding matching the given `keycode` and `modifier` mask.
     ///
     /// # Arguments
@@ -997,6 +1003,13 @@ pub struct MainOptions {
     /// Lower values hide the window's corner radius at screen edges.
     /// Default: 1.0 (full height).
     pub sliver_height: Option<f64>,
+    /// Default per-window padding (pixels) applied when no `[windows.*]`
+    /// rule overrides it. Each tile gives up `default_window_padding` on
+    /// every side, so two adjacent tiles end up separated by twice this
+    /// value — i.e. setting 6 yields a 12px gap between tiles, which
+    /// keeps the focus border (drawn outside the focused tile) from
+    /// being clipped by neighbouring tiles. Default: 6.
+    pub default_window_padding: Option<i32>,
     /// Width of off-screen window slivers in pixels.
     /// Default: 5 pixels.
     pub sliver_width: Option<u16>,
