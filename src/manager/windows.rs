@@ -441,6 +441,14 @@ impl WindowApi for WindowOS {
                 )
             };
             self.frame.max = self.frame.min + size;
+            // Re-read the actual frame from AX: macOS may clamp the
+            // requested size (e.g. to keep the window above the Dock)
+            // and in that case no AXWindowResized event fires, leaving
+            // the optimistic self.frame larger than the real window.
+            // Downstream consumers (focus-border overlay, bounds checks)
+            // would then read a stale frame and draw past the actual
+            // window edge.
+            let _ = self.update_frame();
         }
         self.reenable_enhanced_ui();
     }
